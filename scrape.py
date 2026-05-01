@@ -43,36 +43,48 @@ OUTPUT_DIR = Path("scraped")
 INSPECT_DIR = Path("inspect")
 
 # --- Selectors ---------------------------------------------------------------
-# Blind ships a React/Next.js app; class names are hashed and change on every
-# rebuild. These are first-pass guesses — verify against inspect/*.html on the
-# first run and tighten as needed.
+# Confirmed against inspect/{search,post,homepage}.html (Apr 2026). Blind's
+# data-testid attributes survive Tailwind class-hash churn, so prefer those.
 #
-# Selectors are written tolerantly (multi-fallback / attribute-contains) so a
-# minor UI revision doesn't immediately break the scrape.
-SEL_LOGGED_IN = (
-    '[data-testid="profile-menu"], a[href*="logout" i], '
-    'button[aria-label*="profile" i], img[alt*="profile" i]'
+# Search results page:
+SEL_SEARCH_RESULT_CARD = '[data-testid="article-preview-card"]'
+SEL_SEARCH_RESULT_LINK = 'a[data-testid="article-preview-click-box"]'
+SEL_SEARCH_RESULT_TITLE = '[data-testid="article-preview-title"]'
+# Post page:
+SEL_POST_TITLE = '[data-testid="article-title"]'
+# OP body — the post title is in <h1 data-testid="article-title">; the body is
+# its next-sibling <p>.
+SEL_POST_BODY = '[data-testid="article-title"] + p'
+# Author company badge appears as `<a href="/company/<name>">` inside the post
+# header section. Scoped via :has() so we don't match the first comment's
+# company link.
+SEL_POST_AUTHOR_COMPANY = (
+    'section:has([data-testid="article-title"]) a[href^="/company/"]'
 )
-SEL_SEARCH_RESULT_LINK = 'a[href^="/post/"]'
-SEL_POST_TITLE = 'h1, [class*="postTitle" i], [class*="title" i] h1'
-SEL_POST_BODY = (
-    'article, [class*="postContent" i], [class*="post-body" i], '
-    '[class*="content" i] [class*="body" i]'
+# Comment structure: <div id="comment-group-<id>"> wraps the parent comment +
+# (optional) reply container. Inside the group, descendants matching
+# SEL_COMMENT_NODE are the parent (first) and flat replies (rest).
+SEL_COMMENT_GROUP = '[id^="comment-group-"]'
+SEL_COMMENT_NODE = '[id^="comment-"]:not([id^="comment-group-"])'
+# Within a comment node, the body text is in a <p> (typically with
+# whitespace-pre-wrap). The author company is the first /company/ link.
+SEL_COMMENT_TEXT = "p"
+SEL_COMMENT_AUTHOR_COMPANY = 'a[href^="/company/"]'
+# Buttons like "View 3 more replies..." that hide deeper threads. Their
+# aria-expanded flips to "true" after click.
+SEL_REPLY_TOGGLE = 'button[aria-expanded="false"]'
+# Logged-out heuristic: Blind shows a "Sign in" / "Log in" CTA in the header
+# only when logged out. Its absence indicates a logged-in session.
+SEL_SIGN_IN_CTA = (
+    'a[href*="/login" i], a[href*="/signin" i], '
+    'button:has-text("Sign in"), button:has-text("Log in")'
 )
-SEL_COMMENT_LIST = '[class*="comment" i][class*="list" i], ul[class*="comment" i]'
-SEL_COMMENT_NODE = (
-    '[data-testid*="comment" i], li[class*="comment" i], '
-    'article[class*="comment" i]'
-)
-SEL_COMMENT_TEXT = '[class*="content" i], [class*="body" i], p'
-# Toggles like "View 3 replies" / "Show more replies".
-SEL_REPLY_TOGGLE = 'button, [role="button"]'
 # -----------------------------------------------------------------------------
 
 POST_URL_RE = re.compile(r"^/post/[^/?#]+")
 
 
-async def human_pause(lo=2, hi=4):
+async def human_pause(lo=3, hi=6):
     await asyncio.sleep(random.uniform(lo, hi))
 
 
@@ -86,7 +98,7 @@ async def idle_with_activity(page, duration):
         remaining = end - loop.time()
         if remaining <= 0:
             return
-        await asyncio.sleep(min(remaining, random.uniform(2.0, 5.0)))
+        await asyncio.sleep(min(remaining, random.uniform(3.0, 7.0)))
         if loop.time() >= end:
             return
         try:
@@ -96,11 +108,16 @@ async def idle_with_activity(page, duration):
 
 
 async def is_logged_in(page, wait_sec=5):
+    """Heuristic: when logged out, Blind renders a 'Sign in' CTA in the
+    header. Its absence is taken as logged-in. Wait briefly for the SPA to
+    hydrate before checking — otherwise we'd false-positive on first paint."""
     try:
-        await page.wait_for_selector(
-            SEL_LOGGED_IN, timeout=wait_sec * 1000, state="attached"
-        )
-        return True
+        await page.wait_for_load_state("networkidle", timeout=wait_sec * 1000)
+    except Exception:
+        pass
+    try:
+        signin = await page.query_selector(SEL_SIGN_IN_CTA)
+        return signin is None
     except Exception:
         return False
 
@@ -118,10 +135,15 @@ async def wait_for_login(page, timeout_sec=LOGIN_TIMEOUT_SEC):
     return False
 
 
-async def ensure_logged_in(page):
-    await page.goto(HOMEPAGE, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
-    await human_pause(2, 4)
+async def ensure_logged_in(page, skip_check=False):
+    # wait_until="domcontentloaded" — Blind keeps long-lived connections open
+    # so the default "load" event can hang past 60s. domcontentloaded fires as
+    # soon as the HTML is parsed, which is enough for our subsequent selectors.
+    await page.goto(HOMEPAGE, timeout=60000, wait_until="domcontentloaded")
+    await human_pause(3, 6)
+    if skip_check:
+        print("Skipping login check (--skip-login-check). Assuming logged in.")
+        return True
     if await is_logged_in(page):
         print("Logged in — using existing Chrome session.")
         return True
@@ -130,9 +152,8 @@ async def ensure_logged_in(page):
 
 async def goto_search(page, term):
     url = SEARCH_URL_TEMPLATE.format(term=term)
-    await page.goto(url, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
-    await human_pause(2, 4)
+    await page.goto(url, timeout=60000, wait_until="domcontentloaded")
+    await human_pause(4, 7)
     try:
         await page.wait_for_selector(SEL_SEARCH_RESULT_LINK, timeout=20000)
     except Exception:
@@ -140,30 +161,33 @@ async def goto_search(page, term):
 
 
 async def gather_post_urls_via_scroll(page, max_threads):
-    """Infinite-scroll the results until we have `max_threads` unique post URLs
-    or scrolling produces no new ones for a few rounds.
+    """Collect post URLs from the search-results page.
+
+    Blind caps a single search query at 20 results — there's no infinite-scroll
+    or 'load more' affordance on this surface. We still scroll a bit (humanlike
+    + in case Blind ever serves more), but exit fast on stagnation.
 
     Returns ordered list of {title, url}.
     """
     seen = {}
     stagnant_rounds = 0
     rounds = 0
-    while len(seen) < max_threads and stagnant_rounds < 4:
+    while len(seen) < max_threads and stagnant_rounds < 2:
         rounds += 1
-        anchors = await page.query_selector_all(SEL_SEARCH_RESULT_LINK)
+        cards = await page.query_selector_all(SEL_SEARCH_RESULT_CARD)
         before = len(seen)
-        for a in anchors:
-            href = await a.get_attribute("href")
+        for card in cards:
+            link = await card.query_selector(SEL_SEARCH_RESULT_LINK)
+            if not link:
+                continue
+            href = await link.get_attribute("href")
             if not href or not POST_URL_RE.match(href):
                 continue
             full = urljoin(HOMEPAGE, href.split("?")[0].split("#")[0])
             if full in seen:
                 continue
-            try:
-                raw = (await a.inner_text()).strip()
-            except Exception:
-                raw = ""
-            title = raw.splitlines()[0] if raw else ""
+            title_el = await card.query_selector(SEL_SEARCH_RESULT_TITLE)
+            title = (await title_el.inner_text()).strip() if title_el else ""
             seen[full] = {"url": full, "title": title}
             if len(seen) >= max_threads:
                 break
@@ -173,26 +197,30 @@ async def gather_post_urls_via_scroll(page, max_threads):
             stagnant_rounds += 1
         else:
             stagnant_rounds = 0
-        # Human-like: scroll about a viewport, then dwell.
+        if len(seen) >= max_threads:
+            break
+        # Human-like: scroll about a viewport, then dwell long enough to skim
+        # a handful of post titles.
         await page.evaluate(
             "window.scrollBy(0, document.documentElement.clientHeight * 0.85)"
         )
-        await idle_with_activity(page, random.uniform(2.5, 5.0))
+        await idle_with_activity(page, random.uniform(5.0, 10.0))
     return list(seen.values())[:max_threads]
 
 
 async def read_like_human(page):
     """Land on a thread, scroll in chunks with dwell pauses, occasionally
     scroll back. Dwell pauses include sporadic mouse movement so the OS/Chrome
-    don't classify us as idle."""
-    await idle_with_activity(page, random.uniform(3, 7))
+    don't classify us as idle. Dwells are tuned for a fast-but-real reader —
+    long enough to actually consume a post."""
+    await idle_with_activity(page, random.uniform(5, 10))
     for _ in range(random.randint(2, 4)):
         scroll_px = random.randint(250, 600)
         await page.evaluate(f"window.scrollBy(0, {scroll_px})")
-        await idle_with_activity(page, random.uniform(4, 9))
+        await idle_with_activity(page, random.uniform(6, 12))
     if random.random() < 0.3:
         await page.evaluate(f"window.scrollBy(0, -{random.randint(150, 400)})")
-        await idle_with_activity(page, random.uniform(2, 5))
+        await idle_with_activity(page, random.uniform(4, 8))
 
 
 async def scroll_to_bottom(page, max_rounds=20):
@@ -205,13 +233,13 @@ async def scroll_to_bottom(page, max_rounds=20):
             return
         last_height = height
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await idle_with_activity(page, random.uniform(1.5, 3.0))
+        await idle_with_activity(page, random.uniform(3.0, 6.0))
 
 
-async def expand_replies(page, max_clicks=30):
-    """Click any 'View replies' / 'Show more' toggles so nested comments enter
-    the DOM. Bounded — stops when no matching toggles remain or after
-    `max_clicks` total clicks."""
+async def expand_replies(page, max_clicks=200):
+    """Click 'View N more replies...' toggles so deeper replies hydrate into
+    the DOM. Bounded by `max_clicks` total. Each click flips the button's
+    aria-expanded to 'true', so the same loop selector won't re-pick it."""
     clicks = 0
     while clicks < max_clicks:
         toggles = await page.query_selector_all(SEL_REPLY_TOGGLE)
@@ -221,42 +249,78 @@ async def expand_replies(page, max_clicks=30):
                 txt = (await t.inner_text()).strip().lower()
             except Exception:
                 continue
-            if "repl" not in txt:
-                continue
-            if not ("view" in txt or "show" in txt or "more" in txt):
+            if "more" not in txt or "repl" not in txt:
                 continue
             try:
                 await t.scroll_into_view_if_needed()
-                await human_pause(0.3, 0.9)
+                await human_pause(0.6, 1.4)
                 await t.click()
                 clicks += 1
                 clicked_this_round = True
-                await human_pause(0.5, 1.2)
+                await human_pause(1.0, 2.2)
             except Exception:
                 pass
             if clicks >= max_clicks:
                 break
         if not clicked_this_round:
             return
+    if clicks:
+        print(f"  expanded {clicks} reply group(s)")
+
+
+async def _first_text(elements):
+    """Return the inner_text of the first element with non-empty text, or None.
+
+    Each Blind comment has two `/company/<X>` anchors — a logo wrapper around
+    an <img> (empty innerText) followed by the labeled link with the company
+    name. query_selector picks the first one and yields "", so we have to walk
+    the list and skip text-empty anchors."""
+    for el in elements:
+        try:
+            text = (await el.inner_text()).strip()
+        except Exception:
+            continue
+        if text:
+            return text
+    return None
+
+
+async def _extract_comment_node(node):
+    """Pull {text, company} out of a single DOM comment node."""
+    try:
+        txt_el = await node.query_selector(SEL_COMMENT_TEXT)
+        text = (await (txt_el or node).inner_text()).strip() if txt_el else ""
+    except Exception:
+        text = ""
+    company = None
+    try:
+        links = await node.query_selector_all(SEL_COMMENT_AUTHOR_COMPANY)
+        company = await _first_text(links)
+    except Exception:
+        pass
+    return {"text": text, "company": company}
 
 
 async def extract_comments(page):
-    """Return comments as a flat list of {text} dicts. Replies, if expanded,
-    appear inline in the DOM and get picked up here too. Once we lock in real
-    selectors we can rebuild a parent->child tree from indentation/role attrs."""
-    nodes = await page.query_selector_all(SEL_COMMENT_NODE)
+    """Walk the DOM and return a list of top-level comments, each with a
+    `replies` list. Blind nests replies one level deep under each comment-group,
+    so the structure is: parent comment + flat list of replies."""
+    groups = await page.query_selector_all(SEL_COMMENT_GROUP)
     out = []
-    seen_text = set()
-    for n in nodes:
-        try:
-            txt_el = await n.query_selector(SEL_COMMENT_TEXT)
-            txt = (await (txt_el or n).inner_text()).strip()
-        except Exception:
+    for g in groups:
+        nodes = await g.query_selector_all(SEL_COMMENT_NODE)
+        if not nodes:
             continue
-        if not txt or txt in seen_text:
+        parent = await _extract_comment_node(nodes[0])
+        if not parent["text"]:
             continue
-        seen_text.add(txt)
-        out.append({"text": txt})
+        replies = []
+        for r in nodes[1:]:
+            data = await _extract_comment_node(r)
+            if data["text"]:
+                replies.append(data)
+        parent["replies"] = replies
+        out.append(parent)
     return out
 
 
@@ -266,8 +330,7 @@ async def scrape_thread(page, url):
         await page.bring_to_front()
     except Exception:
         pass
-    await page.goto(url, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
+    await page.goto(url, timeout=60000, wait_until="domcontentloaded")
     await read_like_human(page)
 
     title_el = await page.query_selector(SEL_POST_TITLE)
@@ -276,35 +339,71 @@ async def scrape_thread(page, url):
     body_el = await page.query_selector(SEL_POST_BODY)
     body = (await body_el.inner_text()).strip() if body_el else None
 
+    # OP company badge — scoped to the post header section so it doesn't pick
+    # up the first comment's company link if the OP has no badge. Like comments,
+    # the OP can have both a logo-wrapper anchor and a labeled name anchor; pick
+    # the first with non-empty text.
+    company_links = await page.query_selector_all(SEL_POST_AUTHOR_COMPANY)
+    company = await _first_text(company_links)
+
+    # Trigger comment hydration, then expand all reply chains, then re-scroll
+    # in case the expansion added new height.
     await scroll_to_bottom(page)
     await expand_replies(page)
-    await human_pause(1, 2)
+    await scroll_to_bottom(page, max_rounds=5)
+    await human_pause(1.5, 3.0)
     comments = await extract_comments(page)
-    print(f"  body={'yes' if body else 'no'}  comments={len(comments)}")
-    return {"title": title, "url": url, "body": body, "comments": comments}
+    reply_count = sum(len(c.get("replies") or []) for c in comments)
+    print(
+        f"  body={'yes' if body else 'no'}  company={company or '?'}  "
+        f"comments={len(comments)}+{reply_count}"
+    )
+    return {
+        "title": title,
+        "url": url,
+        "company": company,
+        "body": body,
+        "comments": comments,
+    }
+
+
+def _safe_term(term):
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", term).strip("_") or "search"
 
 
 def compute_save_path(term):
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     now = datetime.now()
-    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", term).strip("_") or "search"
-    return OUTPUT_DIR / f"{safe}_{now:%y_%m}.json"
+    return OUTPUT_DIR / f"{_safe_term(term)}_{now:%y_%m}.json"
 
 
-def load_existing(out_path):
-    """Return {url: entry} for threads already saved at `out_path`. Used to
-    skip already-scraped posts on re-runs in the same month."""
-    if not out_path.exists():
+def load_existing(term):
+    """Return {url: entry} for every thread previously saved under the same
+    search term, across all monthly snapshots. Strict glob `<term>_NN_NN.json`
+    avoids matching a similarly-prefixed term (e.g. `openai` vs `openai_4o`).
+
+    A URL present here with a non-empty body is skipped on re-run; one with a
+    null body is retried."""
+    if not OUTPUT_DIR.exists():
         return {}
-    try:
-        payload = json.loads(out_path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return {}
-    return {
-        t["url"]: t
-        for t in payload.get("threads", []) or []
-        if isinstance(t, dict) and t.get("url")
-    }
+    cache = {}
+    pattern = f"{_safe_term(term)}_[0-9][0-9]_[0-9][0-9].json"
+    for f in OUTPUT_DIR.glob(pattern):
+        try:
+            payload = json.loads(f.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        for t in payload.get("threads") or []:
+            if not (isinstance(t, dict) and t.get("url")):
+                continue
+            url = t["url"]
+            # Prefer the entry with a non-empty body so a half-failed run from
+            # one month doesn't shadow a successful re-scrape from another.
+            existing = cache.get(url)
+            if existing and existing.get("body") and not t.get("body"):
+                continue
+            cache[url] = t
+    return cache
 
 
 def save_snapshot(results, path, term):
@@ -323,9 +422,9 @@ def save_snapshot(results, path, term):
 
 async def scrape_all(page, posts, term):
     out_path = compute_save_path(term)
-    existing = load_existing(out_path)
+    existing = load_existing(term)
     if existing:
-        print(f"Resume: {len(existing)} threads already cached in {out_path.name}")
+        print(f"Resume: {len(existing)} threads already cached for '{term}'")
     results = []
     total = len(posts)
     for i, p in enumerate(posts, 1):
@@ -343,6 +442,7 @@ async def scrape_all(page, posts, term):
             entry = {
                 "title": p.get("title"),
                 "url": p["url"],
+                "company": None,
                 "body": None,
                 "comments": [],
             }
@@ -351,11 +451,11 @@ async def scrape_all(page, posts, term):
         if i == total:
             break
         if random.random() < 0.15:
-            pause = random.uniform(20, 45)
+            pause = random.uniform(35, 75)
             print(f"  (longer break: {pause:.0f}s)")
             await idle_with_activity(page, pause)
         else:
-            await idle_with_activity(page, random.uniform(5, 12))
+            await idle_with_activity(page, random.uniform(10, 22))
     return results, out_path
 
 
@@ -373,9 +473,15 @@ async def connect_to_chrome(p):
 
 
 async def dump_inspect(page, term):
-    """Save the live HTML of the search page and a sample post page so we can
-    fill in the real selector constants. Run once per significant UI change."""
+    """Save the live HTML of the homepage, search page, and a sample post page
+    so we can fill in the real selector constants. Run once per significant UI
+    change."""
     INSPECT_DIR.mkdir(exist_ok=True)
+    # Homepage first — used for the logged-in heuristic check on real runs.
+    await page.goto(HOMEPAGE, timeout=60000, wait_until="domcontentloaded")
+    await idle_with_activity(page, 4)
+    (INSPECT_DIR / "homepage.html").write_text(await page.content())
+    print(f"  wrote {INSPECT_DIR / 'homepage.html'}")
     await goto_search(page, term)
     await idle_with_activity(page, 4)
     (INSPECT_DIR / "search.html").write_text(await page.content())
@@ -387,21 +493,22 @@ async def dump_inspect(page, term):
         return
     href = await anchors[0].get_attribute("href")
     sample = urljoin(HOMEPAGE, href)
-    await page.goto(sample, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
+    await page.goto(sample, timeout=60000, wait_until="domcontentloaded")
     await idle_with_activity(page, 5)
     await scroll_to_bottom(page, max_rounds=10)
     (INSPECT_DIR / "post.html").write_text(await page.content())
     print(f"  wrote {INSPECT_DIR / 'post.html'}  (sample: {sample})")
 
 
-async def scrape(term, max_threads, inspect):
+async def scrape(term, max_threads, inspect, skip_login_check):
     async with async_playwright() as p:
         browser = await connect_to_chrome(p)
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
         page = await context.new_page()
         try:
-            if not await ensure_logged_in(page):
+            # Inspect mode never blocks on login detection — its whole purpose is
+            # to capture HTML we use to fix the login selector.
+            if not await ensure_logged_in(page, skip_check=skip_login_check or inspect):
                 print("Still not logged in — aborting scrape.")
                 return
             if inspect:
@@ -442,11 +549,16 @@ def parse_args():
     parser.add_argument(
         "--inspect",
         action="store_true",
-        help="Dump search.html and a sample post.html under ./inspect/ for selector tuning, then exit.",
+        help="Dump homepage.html, search.html, and a sample post.html under ./inspect/ for selector tuning, then exit.",
+    )
+    parser.add_argument(
+        "--skip-login-check",
+        action="store_true",
+        help="Skip the logged-in detector and proceed assuming the Chrome session is logged in. Use when SEL_LOGGED_IN is wrong.",
     )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    asyncio.run(scrape(args.term, args.max_threads, args.inspect))
+    asyncio.run(scrape(args.term, args.max_threads, args.inspect, args.skip_login_check))
