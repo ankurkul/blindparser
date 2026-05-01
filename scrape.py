@@ -136,8 +136,10 @@ async def wait_for_login(page, timeout_sec=LOGIN_TIMEOUT_SEC):
 
 
 async def ensure_logged_in(page, skip_check=False):
-    await page.goto(HOMEPAGE, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
+    # wait_until="domcontentloaded" — Blind keeps long-lived connections open
+    # so the default "load" event can hang past 60s. domcontentloaded fires as
+    # soon as the HTML is parsed, which is enough for our subsequent selectors.
+    await page.goto(HOMEPAGE, timeout=60000, wait_until="domcontentloaded")
     await human_pause(3, 6)
     if skip_check:
         print("Skipping login check (--skip-login-check). Assuming logged in.")
@@ -150,8 +152,7 @@ async def ensure_logged_in(page, skip_check=False):
 
 async def goto_search(page, term):
     url = SEARCH_URL_TEMPLATE.format(term=term)
-    await page.goto(url, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
+    await page.goto(url, timeout=60000, wait_until="domcontentloaded")
     await human_pause(4, 7)
     try:
         await page.wait_for_selector(SEL_SEARCH_RESULT_LINK, timeout=20000)
@@ -267,6 +268,23 @@ async def expand_replies(page, max_clicks=200):
         print(f"  expanded {clicks} reply group(s)")
 
 
+async def _first_text(elements):
+    """Return the inner_text of the first element with non-empty text, or None.
+
+    Each Blind comment has two `/company/<X>` anchors — a logo wrapper around
+    an <img> (empty innerText) followed by the labeled link with the company
+    name. query_selector picks the first one and yields "", so we have to walk
+    the list and skip text-empty anchors."""
+    for el in elements:
+        try:
+            text = (await el.inner_text()).strip()
+        except Exception:
+            continue
+        if text:
+            return text
+    return None
+
+
 async def _extract_comment_node(node):
     """Pull {text, company} out of a single DOM comment node."""
     try:
@@ -276,9 +294,8 @@ async def _extract_comment_node(node):
         text = ""
     company = None
     try:
-        link = await node.query_selector(SEL_COMMENT_AUTHOR_COMPANY)
-        if link:
-            company = (await link.inner_text()).strip() or None
+        links = await node.query_selector_all(SEL_COMMENT_AUTHOR_COMPANY)
+        company = await _first_text(links)
     except Exception:
         pass
     return {"text": text, "company": company}
@@ -313,8 +330,7 @@ async def scrape_thread(page, url):
         await page.bring_to_front()
     except Exception:
         pass
-    await page.goto(url, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
+    await page.goto(url, timeout=60000, wait_until="domcontentloaded")
     await read_like_human(page)
 
     title_el = await page.query_selector(SEL_POST_TITLE)
@@ -324,9 +340,11 @@ async def scrape_thread(page, url):
     body = (await body_el.inner_text()).strip() if body_el else None
 
     # OP company badge — scoped to the post header section so it doesn't pick
-    # up the first comment's company link if the OP has no badge.
-    company_el = await page.query_selector(SEL_POST_AUTHOR_COMPANY)
-    company = (await company_el.inner_text()).strip() if company_el else None
+    # up the first comment's company link if the OP has no badge. Like comments,
+    # the OP can have both a logo-wrapper anchor and a labeled name anchor; pick
+    # the first with non-empty text.
+    company_links = await page.query_selector_all(SEL_POST_AUTHOR_COMPANY)
+    company = await _first_text(company_links)
 
     # Trigger comment hydration, then expand all reply chains, then re-scroll
     # in case the expansion added new height.
@@ -459,9 +477,8 @@ async def dump_inspect(page, term):
     so we can fill in the real selector constants. Run once per significant UI
     change."""
     INSPECT_DIR.mkdir(exist_ok=True)
-    # Homepage first — that's where SEL_LOGGED_IN gets matched.
-    await page.goto(HOMEPAGE, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
+    # Homepage first — used for the logged-in heuristic check on real runs.
+    await page.goto(HOMEPAGE, timeout=60000, wait_until="domcontentloaded")
     await idle_with_activity(page, 4)
     (INSPECT_DIR / "homepage.html").write_text(await page.content())
     print(f"  wrote {INSPECT_DIR / 'homepage.html'}")
@@ -476,8 +493,7 @@ async def dump_inspect(page, term):
         return
     href = await anchors[0].get_attribute("href")
     sample = urljoin(HOMEPAGE, href)
-    await page.goto(sample, timeout=60000)
-    await page.wait_for_load_state("domcontentloaded")
+    await page.goto(sample, timeout=60000, wait_until="domcontentloaded")
     await idle_with_activity(page, 5)
     await scroll_to_bottom(page, max_rounds=10)
     (INSPECT_DIR / "post.html").write_text(await page.content())
