@@ -69,8 +69,17 @@ Output JSON shape:
     {
       "title": "...",
       "url": "https://www.teamblind.com/post/...",
+      "company": "Anthropic",
       "body": "...",
-      "comments": [{"text": "..."}, ...]
+      "comments": [
+        {
+          "text": "...",
+          "company": "Meta",
+          "replies": [
+            {"text": "...", "company": "Google"}
+          ]
+        }
+      ]
     }
   ]
 }
@@ -103,49 +112,72 @@ Per-thread (`scrape_thread`):
 
 Invariants:
 
-- **Resume is URL-keyed.** `load_existing(out_path)` → `{url: entry}`. Threads
-  whose URL is already cached with a non-empty body are skipped on re-run.
+- **Resume is URL-keyed and cross-month.** `load_existing(term)` globs
+  `scraped/<term>_NN_NN.json` (strict 2-digit month/year — won't false-match a
+  similarly-prefixed term). Threads with a non-empty body are skipped on
+  re-run; null-body entries are retried. When a URL appears in multiple
+  monthly files, the body-present version wins so a half-failed prior run
+  can't shadow a successful re-scrape.
 - **Save path is computed up-front** from `(term, scrape time)`, so every
   incremental save in a run targets the same file even across crashes.
-- **Comments are flat, not nested.** If/when we lock in a real selector for
-  reply-parent relationships, we can rebuild the tree from that — for now a
-  flat dedup'd list is the safe lowest-common-denominator.
+  Earlier months' files are read-only sources of cache, never mutated.
+- **Comments are 2-level**: each top-level comment carries a `replies` list,
+  flat (Blind itself only renders one indent level). Deeper threads collapse
+  into the same flat list at the parent level.
 
-## Selectors are guesses — verify them
+## Selectors
 
-Blind ships a React/Next.js app. Class names are hashed and rotate on rebuild;
-WebFetch can't see post bodies because they're injected client-side. The
-selector constants at the top of `scrape.py` (SEL_*) are **first-pass guesses**
-written tolerantly (multi-fallback / attribute-contains).
+Confirmed against `inspect/{search,post,homepage}.html` (Apr 2026). Blind's
+`data-testid` attributes survive Tailwind class-hash churn, so the selectors
+prefer those over class-name matching:
 
-The `--inspect` flag exists for this. After logging in, run:
+- `[data-testid="article-preview-card"]` — search result card
+- `a[data-testid="article-preview-click-box"]` — post URL link
+- `[data-testid="article-preview-title"]` — post title in search results
+- `[data-testid="article-title"]` — post title on the post page
+- `[data-testid="article-title"] + p` — post body (next-sibling)
+- `section:has([data-testid="article-title"]) a[href^="/company/"]` — OP company badge
+- `[id^="comment-group-"]` — top-level comment thread wrapper
+- `[id^="comment-"]:not([id^="comment-group-"])` — individual comment node
+- `a[href^="/company/"]` (within a comment) — commenter company badge
+- `button[aria-expanded="false"]` containing "more repl" — reply expand toggle
 
-```
-python3 scrape.py openai --inspect
-```
+Comment nesting on Blind is exactly **two levels** — a parent comment and a
+flat list of replies, both rendered with `pl-[52px]` indentation. Deeper
+threads are collapsed into the same flat reply list.
 
-It writes `inspect/search.html` and `inspect/post.html` from the live DOM.
-Open both, find the real wrappers for: post list links, post title, post body,
-comment list, individual comment, comment body, reply-toggle button. Update
-the SEL_* constants. Re-run.
+Re-run `--inspect` if Blind ships a UI change and selectors break. Diagnostics:
 
-If `gather_post_urls_via_scroll` reports `+0` per round from the start, the
-search-result link selector is wrong. If `body=no  comments=0` shows for every
-thread, the post-page selectors are wrong.
+- `gather_post_urls_via_scroll` reports `+0` from the start → search selectors broken.
+- Per-thread `body=no` everywhere → post-page selectors broken.
+- `comments=0+0` everywhere → comment-group selector broken.
+
+## Search-results cap
+
+Blind serves at most **20 results per `/search/<term>` page** with no infinite
+scroll or "load more" affordance. `--max-threads N` with N > 20 will still
+return only ~20 threads from a single term. Run multiple, more-specific
+searches (e.g. "Anthropic onsite", "Anthropic SWE", "Anthropic L5") to widen
+coverage.
 
 ## Human-like behavior (don't trip anti-bot)
 
 `scrape.py` interleaves realistic dwell time so Cloudflare and Chrome's
 tab-discarding don't punish us:
 
-- `read_like_human(page)` — 3–7s initial dwell, 2–4 scroll chunks each followed
-  by 4–9s dwell, 30% chance of a brief scroll-back.
+- `read_like_human(page)` — 5–10s initial dwell, 2–4 scroll chunks each
+  followed by 6–12s dwell, 30% chance of a brief scroll-back (4–8s).
+- `gather_post_urls_via_scroll` — 5–10s dwell between scroll-down rounds on
+  the search-results page.
 - `idle_with_activity(page, duration)` — all pauses ≥5s wrap this, which nudges
-  `page.mouse.move` to a random viewport location every 2–5s. Prevents macOS
+  `page.mouse.move` to a random viewport location every 3–7s. Prevents macOS
   battery saver / Chrome discarding the tab as inactive.
 - `scrape_thread` calls `page.bring_to_front()` before each navigation.
-- Inter-thread pauses: 5–12s normally, 15% chance of a 20–45s "longer break."
-- `expand_replies` adds 0.3–1.2s pauses before/after each click.
+- Inter-thread pauses: 10–22s normally, 15% chance of a 35–75s "longer break."
+- `expand_replies` adds 0.6–1.4s before and 1.0–2.2s after each click.
+
+Calibrated for a fast-but-real reader — long enough to actually consume a
+post body, short enough to finish 100 threads in a reasonable session.
 
 Do not remove these without thinking — the sister project hit `TargetClosedError`
 repeatedly before they were added.
